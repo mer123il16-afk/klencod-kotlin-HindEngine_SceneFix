@@ -1,0 +1,115 @@
+name: Build HIND ENGINE
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "26.1.10909125"
+  CMAKE_VERSION: "3.22.1"
+  KOTLIN_VERSION: "1.9.24"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash          # bash = -e -o pipefail, so "| tee" never hides a failure
+    steps:
+      - uses: actions/checkout@v4
+
+      # Phone upload: put the project ZIP in the repository root and it is unpacked here.
+      - name: Unpack project ZIP (if uploaded as ZIP)
+        run: |
+          shopt -s nullglob
+          zips=(HindEngine*.zip)
+          if [ ${#zips[@]} -gt 1 ]; then echo "Keep only ONE HindEngine*.zip in the repository"; exit 1; fi
+          if [ ${#zips[@]} -eq 1 ]; then unzip -o -q "${zips[0]}" -x '.github/*'; fi
+          test -f settings.gradle.kts
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+
+      - name: Install Android SDK, NDK, CMake
+        run: |
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SM" --licenses > /dev/null || true
+          "$SM" "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
+
+      - name: Install test dependencies (real Mesa OpenGL ES + Lua)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ libgles-dev libegl-dev libgl1-mesa-dri libegl-mesa0 liblua5.4-dev
+
+      - name: Verify official Lua 5.4.6 checksum
+        run: |
+          curl -fsSL --retry 3 -o lua.tar.gz https://www.lua.org/ftp/lua-5.4.6.tar.gz
+          echo "7d5ea1b9cb6aa0b59ca3dde1c6adcb57ef83a1ba8e5432c0ecd06bf439b3ad88  lua.tar.gz" | sha256sum -c -
+          tar -xzf lua.tar.gz -C "$RUNNER_TEMP"
+          echo "LUA_SOURCE_DIR=$RUNNER_TEMP/lua-5.4.6" >> "$GITHUB_ENV"
+
+      - name: Native tests (logic, scripts, navigation, OpenGL ES)
+        run: |
+          mkdir -p test-results
+          bash tests/native/run_tests.sh 2>&1 | tee test-results/native.log
+
+      - name: JNI + Kotlin end-to-end test
+        run: |
+          curl -fsSL --retry 3 -o kotlinc.zip "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+          unzip -q kotlinc.zip -d "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/kotlinc/bin:$PATH"
+          mkdir -p "$RUNNER_TEMP/jni"
+          cp "$JAVA_HOME/include/jni.h" "$JAVA_HOME/include/linux/jni_md.h" "$RUNNER_TEMP/jni/"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar" JNI_INC="$RUNNER_TEMP/jni" \
+            bash tests/jvm/run_jvm_tests.sh 2>&1 | tee test-results/jvm.log
+
+      - name: Build Debug APK (C++, Lua, Kotlin, JNI)
+        run: gradle assembleDebug --stacktrace 2>&1 | tee test-results/debug-build.log
+
+      - name: Check the Debug APK really contains the engine
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK"
+          unzip -l "$APK" > test-results/apk-contents.txt
+          for abi in arm64-v8a armeabi-v7a; do grep -q "lib/$abi/libhindengine.so" test-results/apk-contents.txt; done
+
+      - name: Upload Debug APK (kept even if Release fails later)
+        uses: actions/upload-artifact@v4
+        with:
+          name: HindEngine-Debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Build Release APK
+        run: gradle assembleRelease --stacktrace 2>&1 | tee test-results/release-build.log
+
+      - name: Sign Release APK (only when keystore secrets exist)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then echo "No keystore: release APK stays unsigned (not installable)"; exit 0; fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          D=app/build/outputs/apk/release
+          "$BT/zipalign" -P 16 -f 4 $D/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk" 2>/dev/null || "$BT/zipalign" -p -f 4 $D/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEYSTORE_PASSWORD --out $D/app-release-signed.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify $D/app-release-signed.apk
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HindEngine-Release-APK
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload test results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HindEngine-logs
+          path: test-results/
+          if-no-files-found: warn
